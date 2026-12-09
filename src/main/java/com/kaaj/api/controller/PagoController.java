@@ -2,6 +2,7 @@ package com.kaaj.api.controller;
 
 import com.kaaj.api.model.*;
 import com.kaaj.api.repository.*;
+import com.kaaj.api.service.PagoConfirmacionService;
 import com.kaaj.api.service.StripeService;
 import com.kaaj.api.dto.CrearPagoProgramadoDTO;
 import lombok.extern.slf4j.Slf4j;
@@ -21,6 +22,7 @@ import java.util.*;
 public class PagoController {
 
     private final StripeService stripeService;
+    private final PagoConfirmacionService pagoConfirmacionService;
     private final UsuarioRepository usuarioRepository;
     private final SaldoRepository saldoRepository;
     private final PagoStripeRepository pagoStripeRepository;
@@ -29,6 +31,7 @@ public class PagoController {
     private final String stripePublicKey;
 
     public PagoController(StripeService stripeService,
+                          PagoConfirmacionService pagoConfirmacionService,
                           UsuarioRepository usuarioRepository,
                           SaldoRepository saldoRepository,
                           PagoStripeRepository pagoStripeRepository,
@@ -36,6 +39,7 @@ public class PagoController {
                           CondominioRepository condominioRepository,
                           @Value("${stripe.api.public-key}") String stripePublicKey) {
         this.stripeService = stripeService;
+        this.pagoConfirmacionService = pagoConfirmacionService;
         this.usuarioRepository = usuarioRepository;
         this.saldoRepository = saldoRepository;
         this.pagoStripeRepository = pagoStripeRepository;
@@ -582,14 +586,35 @@ public class PagoController {
             String correo = (String) request.get("correo");
             BigDecimal monto = new BigDecimal(request.get("monto").toString());
             String descripcion = (String) request.get("descripcion");
+            Integer saldoId = request.get("saldoId") != null
+                    ? Integer.parseInt(request.get("saldoId").toString())
+                    : null;
 
             if (stripeService == null) {
                 throw new RuntimeException("StripeService no está disponible");
             }
 
+            // Stripe exige un mínimo; además evita montos negativos o en cero.
+            if (monto.compareTo(new BigDecimal("10")) < 0) {
+                return respuestaPagoInvalido("El monto mínimo es de $10.00 MXN");
+            }
+
             Usuario usuario = usuarioRepository.findByCorreo(correo);
             if (usuario == null) {
                 throw new RuntimeException("Usuario no encontrado");
+            }
+
+            // Si se paga un adeudo concreto: debe ser del usuario y el monto no puede exceder lo pendiente.
+            if (saldoId != null) {
+                Saldo saldo = saldoRepository.findById(saldoId.longValue()).orElse(null);
+                if (saldo == null || !saldo.getUsuario().getId().equals(usuario.getId())) {
+                    return respuestaPagoInvalido("El adeudo no existe o no pertenece al usuario");
+                }
+                BigDecimal pendiente = saldo.getSaldoActual() != null ? saldo.getSaldoActual() : saldo.getMonto();
+                if (Boolean.TRUE.equals(saldo.getPagado()) || pendiente == null
+                        || monto.compareTo(pendiente) > 0) {
+                    return respuestaPagoInvalido("El monto excede el saldo pendiente del adeudo");
+                }
             }
 
             String stripeCustomerId = usuario.getStripeCustomerId();
@@ -606,7 +631,8 @@ public class PagoController {
                 descripcion,
                 usuario.getCorreo(),
                 usuario.getNombre(),
-                stripeCustomerId
+                stripeCustomerId,
+                saldoId
             );
 
             Map<String, Object> response = new HashMap<>();
@@ -628,134 +654,61 @@ public class PagoController {
         }
     }
 
+    private ResponseEntity<?> respuestaPagoInvalido(String mensaje) {
+        Map<String, Object> error = new HashMap<>();
+        error.put("error", "Solicitud de pago inválida");
+        error.put("message", mensaje);
+        error.put("timestamp", LocalDateTime.now().toString());
+        return ResponseEntity.badRequest().body(error);
+    }
+
+    /**
+     * Confirmación inmediata para la app. NO confía en el cliente: consulta el PaymentIntent a Stripe
+     * y registra el importe cobrado de verdad. El webhook (/webhook) hace lo mismo como respaldo,
+     * y el registro es idempotente, así que llamar a ambos no duplica el pago.
+     */
     @PostMapping("/confirmar-pago")
     public ResponseEntity<?> confirmarPago(@RequestBody Map<String, Object> request) {
         try {
             String paymentIntentId = (String) request.get("paymentIntentId");
             String correo = (String) request.get("correo");
-            BigDecimal monto = new BigDecimal(request.get("monto").toString());
-            String descripcion = (String) request.get("descripcion");
             Integer saldoId = request.containsKey("saldoId") && request.get("saldoId") != null
                     ? Integer.parseInt(request.get("saldoId").toString())
                     : null;
 
-            String stripeCustomerId = (String) request.get("stripeCustomerId");
-
-            Usuario usuario = usuarioRepository.findByCorreo(correo);
-            if (usuario == null) {
-                throw new RuntimeException("Usuario no encontrado");
+            if (paymentIntentId == null || paymentIntentId.isBlank() || correo == null) {
+                return respuestaConfirmacionInvalida("Datos incompletos");
             }
 
-            if (stripeCustomerId != null && !stripeCustomerId.equals(usuario.getStripeCustomerId())) {
-                usuario.setStripeCustomerId(stripeCustomerId);
-                usuarioRepository.save(usuario);
+            com.stripe.model.PaymentIntent intent = stripeService.obtenerPaymentIntent(paymentIntentId);
+
+            // El pago debe pertenecer al usuario que lo reclama.
+            String correoDelPago = intent.getMetadata() != null ? intent.getMetadata().get("email") : null;
+            if (!correo.equalsIgnoreCase(correoDelPago)) {
+                log.warn("confirmar-pago: el pago {} no pertenece a {}", paymentIntentId, correo);
+                return respuestaConfirmacionInvalida("El pago no corresponde al usuario");
             }
 
-            PagoStripe pagoStripe = new PagoStripe();
-            pagoStripe.setUsuario(usuario);
-            pagoStripe.setStripePaymentId(paymentIntentId);
-            pagoStripe.setMonto(monto);
-            pagoStripe.setMoneda("MXN");
-            pagoStripe.setConcepto(descripcion);
-            pagoStripe.setEstado("succeeded");
-            pagoStripe.setFechaCreacion(LocalDateTime.now());
-            pagoStripe.setFechaConfirmacion(LocalDateTime.now());
-            pagoStripe.setStripeCustomerId(stripeCustomerId);
-
-            BigDecimal saldoRestante = monto;
-            List<Saldo> saldosActualizados = new ArrayList<>();
-
-            if (saldoId != null) {
-                Saldo saldoEspecifico = saldoRepository.findById(saldoId.longValue())
-                        .orElseThrow(() -> new RuntimeException("Saldo no encontrado con ID: " + saldoId));
-
-                if (!saldoEspecifico.getUsuario().getId().equals(usuario.getId())) {
-                    throw new RuntimeException("El saldo no pertenece al usuario");
-                }
-
-                BigDecimal saldoPendiente = saldoEspecifico.getSaldoActual();
-                if (saldoPendiente == null) {
-                    saldoPendiente = saldoEspecifico.getMonto();
-                }
-
-                if (monto.compareTo(saldoPendiente) >= 0) {
-                    saldoEspecifico.setPagado(true);
-                    saldoEspecifico.setSaldoActual(BigDecimal.ZERO);
-                    saldoEspecifico.setFechaPagoCompletado(LocalDateTime.now());
-                    saldoRestante = monto.subtract(saldoPendiente);
-                    pagoStripe.setEsParcial(false);
-                } else {
-                    saldoEspecifico.setSaldoActual(saldoPendiente.subtract(monto));
-                    saldoEspecifico.setPagado(false);
-                    saldoRestante = BigDecimal.ZERO;
-                    pagoStripe.setEsParcial(true);
-                }
-
-                saldoEspecifico.setFechaPago(LocalDate.now());
-                saldoEspecifico.setUltimoMovimiento(new java.sql.Timestamp(System.currentTimeMillis()));
-                saldosActualizados.add(saldoEspecifico);
-
-            } else {
-                pagoStripe.setEsParcial(false);
-
-                Condominio condominioUsuario = usuario.getCondominio();
-                List<Saldo> saldosPendientes;
-
-                if (condominioUsuario != null) {
-                    saldosPendientes = saldoRepository.findByUsuarioAndCondominioAndPagadoFalse(usuario, condominioUsuario);
-                } else {
-                    saldosPendientes = saldoRepository.findSaldosPendientesByUsuario(usuario);
-                }
-
-                for (Saldo saldo : saldosPendientes) {
-                    if (saldoRestante.compareTo(BigDecimal.ZERO) <= 0) {
-                        break;
-                    }
-
-                    BigDecimal saldoPendiente = saldo.getSaldoActual();
-                    if (saldoPendiente == null) {
-                        saldoPendiente = saldo.getMonto();
-                    }
-
-                    if (saldoPendiente != null && saldoPendiente.compareTo(BigDecimal.ZERO) > 0) {
-                        if (saldoPendiente.compareTo(saldoRestante) <= 0) {
-                            saldo.setPagado(true);
-                            saldo.setSaldoActual(BigDecimal.ZERO);
-                            saldo.setFechaPago(LocalDate.now());
-                            saldo.setFechaPagoCompletado(LocalDateTime.now());
-                            saldoRestante = saldoRestante.subtract(saldoPendiente);
-                        } else {
-                            saldo.setSaldoActual(saldoPendiente.subtract(saldoRestante));
-                            saldo.setPagado(false);
-                            saldo.setFechaPago(LocalDate.now());
-                            pagoStripe.setEsParcial(true);
-                            saldoRestante = BigDecimal.ZERO;
-                        }
-
-                        saldo.setUltimoMovimiento(new java.sql.Timestamp(System.currentTimeMillis()));
-                        saldosActualizados.add(saldo);
-                    }
-                }
-            }
-
-            pagoStripeRepository.save(pagoStripe);
-
-            if (!saldosActualizados.isEmpty()) {
-                saldoRepository.saveAll(saldosActualizados);
-            }
+            PagoConfirmacionService.ResultadoPago resultado =
+                    pagoConfirmacionService.registrarPagoConfirmado(intent, saldoId);
 
             Map<String, Object> response = new HashMap<>();
             response.put("success", true);
-            response.put("message", "Pago confirmado y registrado exitosamente");
+            response.put("message", resultado.yaRegistrado()
+                    ? "El pago ya estaba registrado"
+                    : "Pago confirmado y registrado exitosamente");
             response.put("paymentIntentId", paymentIntentId);
             response.put("fecha", LocalDateTime.now().toString());
-            response.put("montoPagado", monto);
-            response.put("saldosActualizados", saldosActualizados.size());
-            response.put("saldoRestante", saldoRestante);
-            response.put("esParcial", pagoStripe.getEsParcial());
+            response.put("montoPagado", resultado.monto());
+            response.put("saldosActualizados", resultado.saldosActualizados());
+            response.put("saldoRestante", resultado.saldoRestante());
+            response.put("esParcial", resultado.esParcial());
 
             return ResponseEntity.ok(response);
 
+        } catch (PagoConfirmacionService.PagoInvalidoException e) {
+            log.warn("confirmar-pago rechazado: {}", e.getMessage());
+            return respuestaConfirmacionInvalida(e.getMessage());
         } catch (Exception e) {
             log.error("Error al confirmar el pago", e);
             Map<String, Object> error = new HashMap<>();
@@ -765,6 +718,14 @@ public class PagoController {
 
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(error);
         }
+    }
+
+    private ResponseEntity<?> respuestaConfirmacionInvalida(String mensaje) {
+        Map<String, Object> error = new HashMap<>();
+        error.put("success", false);
+        error.put("message", mensaje);
+        error.put("timestamp", LocalDateTime.now().toString());
+        return ResponseEntity.badRequest().body(error);
     }
 
     @PostMapping("/admin/crear-pago")
