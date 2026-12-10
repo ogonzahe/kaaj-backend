@@ -16,4 +16,5 @@ public class VisitaRequest {
     private LocalDate fechaProgramada;
     private LocalTime horaProgramada;
     private Integer usuarioId;
+    private String codigoQr;
 }

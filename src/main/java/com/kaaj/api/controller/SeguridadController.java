@@ -33,6 +33,7 @@ public class SeguridadController {
             if (visitas == null) {
                 visitas = new ArrayList<>();
             }
+            marcarExpiradas(visitas);
 
             List<Map<String, Object>> visitasDto = new ArrayList<>();
 
@@ -94,7 +95,7 @@ public class SeguridadController {
 
             Visita visita = visitaOpt.get();
             log.info("Visita encontrada: {} | Fecha: {} | Hora: {}",
-                     visita.getNombreVisitante(), visita.getFechaProgramada(), visita.getHoraProgramada());
+                    visita.getNombreVisitante(), visita.getFechaProgramada(), visita.getHoraProgramada());
 
             LocalDate hoy = LocalDate.now();
             LocalTime ahora = LocalTime.now();
@@ -118,15 +119,15 @@ public class SeguridadController {
             // 3. Si es para hoy, validar hora
             if (fechaVisita.equals(hoy)) {
                 if (horaVisita != null) {
-                    LocalTime horaMinima = horaVisita.minusHours(2);
-                    LocalTime horaMaxima = horaVisita.plusHours(4);
+LocalTime horaMinima = horaVisita.isBefore(LocalTime.of(2, 0)) ? LocalTime.MIN : horaVisita.minusHours(2);
+LocalTime horaMaxima = horaVisita.isAfter(LocalTime.of(19, 59)) ? LocalTime.MAX : horaVisita.plusHours(4);
 
                     if (ahora.isBefore(horaMinima)) {
                         return ResponseEntity.status(HttpStatus.BAD_REQUEST)
                             .body(Map.of(
                                 "success", false,
                                 "message", "⏳ Visita programada para " + horaVisita +
-                                         ". Puede acceder desde " + horaMinima
+                                        ". Puede acceder desde " + horaMinima
                             ));
                     }
 
@@ -201,6 +202,24 @@ public class SeguridadController {
                 .body(Map.of("success", false, "message", "Error interno del servidor"));
         }
     }
+    private boolean estaExpirada(Visita v) {
+    if (v.getEstado() != Visita.EstadoVisita.Generado) return false;
+    LocalDate hoy = LocalDate.now();
+    if (v.getFechaProgramada().isBefore(hoy)) return true;
+    if (v.getFechaProgramada().isAfter(hoy) || v.getHoraProgramada() == null) return false;
+    LocalTime ref = v.getHoraProgramada();
+    LocalTime max = ref.isAfter(LocalTime.of(19, 59)) ? LocalTime.MAX : ref.plusHours(4);
+    return LocalTime.now().isAfter(max);
+}
+
+private void marcarExpiradas(List<Visita> visitas) {
+    for (Visita v : visitas) {
+        if (estaExpirada(v)) {
+            v.setEstado(Visita.EstadoVisita.Expirado);
+            visitaRepo.save(v);
+        }
+    }
+}
 
     // Método para extraer código del texto QR
     private String extraerCodigoQR(String qrTexto) {
@@ -277,6 +296,7 @@ public class SeguridadController {
             if (visitasHoy == null) {
                 visitasHoy = new ArrayList<>();
             }
+            marcarExpiradas(visitasHoy);
 
             long total = visitasHoy.size();
             long utilizados = visitasHoy.stream()

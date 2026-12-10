@@ -28,9 +28,10 @@ public class VisitaController {
     @PostMapping("/generar")
     public ResponseEntity<?> generarVisita(@RequestBody VisitaRequest request) {
         try {
-            // Generar c??digo QR ??nico
-            String codigoQr = "KAJ-VIS-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
-
+            // Generar
+            String codigoQr = (request.getCodigoQr() != null && !request.getCodigoQr().isBlank())
+                    ? request.getCodigoQr().trim()
+                    : "KAJ-VIS-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
             Visita visita = new Visita();
             visita.setCodigoQr(codigoQr);
             visita.setNombreVisitante(request.getNombreVisitante());
